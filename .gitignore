@@ -15,3 +15,6 @@ external/Wav2Lip/temp/
 *.mp4
 *.wav
 *.mp3
+__pycache__/
+*.pyc
+.vscode/
