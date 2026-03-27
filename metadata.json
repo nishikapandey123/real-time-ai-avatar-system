@@ -1,0 +1,5 @@
+{
+  "name": "Real-Time AI Avatar System",
+  "description": "A low-latency conversational agent with lip-synced avatar streaming using Gemini Live and MuseTalk architecture.",
+  "requestFramePermissions": ["microphone", "camera"]
+}
