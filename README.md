@@ -24,6 +24,7 @@ Frontend URL:
 
 Prerequisites:
 - Python 3.10+
+- Docker with Docker Compose
 - Ollama installed locally
 - Piper installed locally or available as an executable
 - Wav2Lip dependencies and model weights for video generation
@@ -38,6 +39,25 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install -r backend\requirements.txt
 pip install -r external\Wav2Lip\requirements.txt
+```
+
+Start PostgreSQL:
+
+```powershell
+docker compose up -d postgres
+```
+
+The local database is created with:
+
+- Database: `avatar_db`
+- Username: `postgres`
+- Password: `root`
+- Connection: `postgresql://postgres:root@127.0.0.1:5432/avatar_db`
+
+Override the connection when needed:
+
+```powershell
+$env:DATABASE_URL="postgresql://postgres:root@127.0.0.1:5432/avatar_db"
 ```
 
 Start backend:
@@ -136,6 +156,7 @@ Open these URLs after starting the backend:
 - `http://localhost:8000/api/liveportrait/health`
 
 The open-source health endpoint reports readiness for:
+- PostgreSQL
 - Ollama
 - faster-whisper
 - Piper
@@ -173,12 +194,19 @@ The open-source health endpoint reports readiness for:
 ## API endpoints
 
 - `GET /api/open-source/health`
+- `GET /api/database/health`
+- `GET /api/open-source/history`
 - `POST /api/open-source/chat`
 - `POST /api/open-source/avatar-response`
 - `POST /api/open-source/avatar-voice-response`
 - `GET /api/jobs/{job_id}/audio`
 - `GET /api/jobs/{job_id}/video`
+- `GET /api/jobs/{job_id}`
 - `GET /api/lipsync/health`
 - `POST /api/lipsync/generate`
 - `GET /api/liveportrait/health`
 - `POST /api/liveportrait/generate`
+
+## PostgreSQL persistence
+
+The backend creates the `avatar_jobs` table automatically. Each operation records its status and metadata. Chat text, transcripts, replies, uploaded avatar/audio/driving media, generated speech, generated videos, failures, and websocket audio are stored in PostgreSQL. Generated media URLs read the saved bytes from PostgreSQL, so completed results do not depend on files under `backend/jobs`.
