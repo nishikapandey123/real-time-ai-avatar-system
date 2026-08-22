@@ -123,6 +123,30 @@ export default function App() {
     return () => window.removeEventListener('resize', updateSize);
   }, [avatarImage, generatedVideoUrl]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const loadHistory = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/open-source/history`);
+        if (!response.ok) return;
+        const data = await response.json() as {
+          jobs?: Array<{ job_id: string; user_text: string; reply: string }>;
+        };
+        if (cancelled) return;
+        setMessages((data.jobs || []).flatMap((job) => [
+          { role: 'user' as const, text: job.user_text },
+          { role: 'bot' as const, text: job.reply },
+        ]));
+      } catch {
+        return;
+      }
+    };
+    void loadHistory();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => () => {
     if (recordingTimeoutRef.current) {
       window.clearTimeout(recordingTimeoutRef.current);

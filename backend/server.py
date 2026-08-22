@@ -10,9 +10,10 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
 
+import database
 from modules.stt import WhisperRunner
 from modules.tts import PiperRunner
 from modules.wav2lip import Wav2LipRunner
@@ -63,6 +64,11 @@ class ChatRequest(BaseModel):
 
 
 manager = ConnectionManager()
+
+
+@app.on_event("startup")
+def initialize_database():
+    database.ensure_schema()
 
 
 def ollama_request(path: str, payload: dict | None = None) -> dict:
@@ -123,6 +129,24 @@ def save_upload(upload: UploadFile, target_path: Path) -> None:
         shutil.copyfileobj(upload.file, file_handle)
 
 
+def job_error_message(exc: Exception) -> str:
+    if isinstance(exc, HTTPException):
+        return json.dumps(exc.detail) if isinstance(exc.detail, dict) else str(exc.detail)
+    return str(exc)
+
+
+def stored_media_response(job_id: str, media_kind: str) -> Response:
+    media = database.get_media(job_id, media_kind)
+    if not media or media["data"] is None:
+        raise HTTPException(status_code=404, detail=f"{media_kind.title()} not found.")
+    filename = media["filename"] or f"{job_id}.{media_kind}"
+    return Response(
+        content=bytes(media["data"]),
+        media_type=media["content_type"] or "application/octet-stream",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
+
+
 def infer_expression(text: str) -> str:
     lowered = text.lower()
     positive_words = ["great", "happy", "glad", "wonderful", "excellent", "love"]
@@ -135,13 +159,15 @@ def infer_expression(text: str) -> str:
 
 
 def pipeline_status() -> dict:
+    database_status = database.check_connection()
     ollama_status = check_ollama()
     stt_issues = stt_runner.validate()
     tts_issues = tts_runner.validate()
     wav2lip_issues = runner.validate()
     liveportrait_issues = liveportrait_runner.validate()
     return {
-        "ready": ollama_status.get("ready") and not stt_issues and not tts_issues and not wav2lip_issues,
+        "ready": database_status.get("ready") and ollama_status.get("ready") and not stt_issues and not tts_issues and not wav2lip_issues,
+        "database": database_status,
         "ollama": ollama_status,
         "stt_ready": len(stt_issues) == 0,
         "stt_issues": stt_issues,
@@ -159,21 +185,49 @@ async def open_source_health():
     return pipeline_status()
 
 
+@app.get("/api/database/health")
+async def database_health():
+    return database.check_connection()
+
+
+@app.get("/api/open-source/history")
+async def open_source_history(limit: int = 50):
+    normalized_limit = min(max(limit, 1), 200)
+    return {"jobs": database.list_history(normalized_limit)}
+
+
 @app.post("/api/open-source/chat")
 async def open_source_chat(request: ChatRequest):
     if not request.message.strip():
         raise HTTPException(status_code=400, detail="Message is required.")
 
     status = pipeline_status()
+    if not status["database"].get("ready"):
+        raise HTTPException(status_code=500, detail={"message": "PostgreSQL is not ready.", **status})
     if not status["ollama"].get("ready"):
         raise HTTPException(status_code=500, detail={"message": "Ollama is not ready.", **status})
 
+    job_id = uuid.uuid4().hex
+    database.create_job(
+        job_id,
+        "chat",
+        model=OLLAMA_MODEL,
+        user_message=request.message,
+    )
     try:
         reply = generate_reply(request.message)
     except urllib.error.URLError as exc:
+        database.fail_job(job_id, str(exc))
         raise HTTPException(status_code=500, detail=f"Failed to reach Ollama: {exc}") from exc
 
-    return {"reply": reply, "model": OLLAMA_MODEL, "expression": infer_expression(reply)}
+    expression = infer_expression(reply)
+    database.complete_job(job_id, reply=reply, expression=expression)
+    return {
+        "reply": reply,
+        "model": OLLAMA_MODEL,
+        "job_id": job_id,
+        "expression": expression,
+    }
 
 
 @app.post("/api/open-source/avatar-response")
@@ -182,7 +236,7 @@ async def open_source_avatar_response(message: str = Form(...), avatar: UploadFi
         raise HTTPException(status_code=400, detail="Message is required.")
 
     status = pipeline_status()
-    if not status["ready"] and (not status["ollama"].get("ready") or not status["tts_ready"] or not status["wav2lip_ready"]):
+    if not status["ready"]:
         raise HTTPException(status_code=500, detail={"message": "Avatar pipeline is not ready.", **status})
 
     job_id = uuid.uuid4().hex
@@ -198,30 +252,52 @@ async def open_source_avatar_response(message: str = Form(...), avatar: UploadFi
     text_path = outputs_dir / "reply.txt"
 
     save_upload(avatar, avatar_path)
+    database.create_job(
+        job_id,
+        "avatar_response",
+        model=OLLAMA_MODEL,
+        user_message=message,
+        avatar_filename=avatar.filename or "avatar.png",
+        avatar_content_type=avatar.content_type or "application/octet-stream",
+        avatar_data=avatar_path.read_bytes(),
+    )
 
     try:
         reply = generate_reply(message)
-    except urllib.error.URLError as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to reach Ollama: {exc}") from exc
+        text_path.write_text(reply, encoding="utf-8")
+        tts_result = await tts_runner.synthesize_to_file(reply, audio_path)
+        if tts_result.returncode != 0 or not audio_path.exists():
+            raise HTTPException(status_code=500, detail={"message": "Speech synthesis failed.", "stdout": tts_result.stdout[-4000:], "stderr": tts_result.stderr[-4000:]})
 
-    text_path.write_text(reply, encoding="utf-8")
-    tts_result = await tts_runner.synthesize_to_file(reply, audio_path)
-    if tts_result.returncode != 0 or not audio_path.exists():
-        raise HTTPException(status_code=500, detail={"message": "Speech synthesis failed.", "stdout": tts_result.stdout[-4000:], "stderr": tts_result.stderr[-4000:]})
+        wav2lip_result = await runner.generate(avatar_path, audio_path, video_path)
+        if wav2lip_result.returncode != 0 or not video_path.exists():
+            raise HTTPException(status_code=500, detail={"message": "Wav2Lip generation failed.", "stdout": wav2lip_result.stdout[-4000:], "stderr": wav2lip_result.stderr[-4000:]})
 
-    wav2lip_result = await runner.generate(avatar_path, audio_path, video_path)
-    if wav2lip_result.returncode != 0 or not video_path.exists():
-        raise HTTPException(status_code=500, detail={"message": "Wav2Lip generation failed.", "stdout": wav2lip_result.stdout[-4000:], "stderr": wav2lip_result.stderr[-4000:]})
-
-    expression = infer_expression(reply)
-    return {
-        "reply": reply,
-        "model": OLLAMA_MODEL,
-        "job_id": job_id,
-        "expression": expression,
-        "audio_url": f"/api/jobs/{job_id}/audio",
-        "video_url": f"/api/jobs/{job_id}/video",
-    }
+        expression = infer_expression(reply)
+        database.complete_job(
+            job_id,
+            reply=reply,
+            expression=expression,
+            output_audio_filename="reply.wav",
+            output_audio_content_type="audio/wav",
+            output_audio_data=audio_path.read_bytes(),
+            output_video_filename="avatar-response.mp4",
+            output_video_content_type="video/mp4",
+            output_video_data=video_path.read_bytes(),
+        )
+        return {
+            "reply": reply,
+            "model": OLLAMA_MODEL,
+            "job_id": job_id,
+            "expression": expression,
+            "audio_url": f"/api/jobs/{job_id}/audio",
+            "video_url": f"/api/jobs/{job_id}/video",
+        }
+    except Exception as exc:
+        database.fail_job(job_id, job_error_message(exc))
+        raise
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
 @app.post("/api/open-source/avatar-voice-response")
@@ -246,53 +322,79 @@ async def open_source_avatar_voice_response(avatar: UploadFile = File(...), audi
 
     save_upload(avatar, avatar_path)
     save_upload(audio, prompt_audio_path)
-
-    transcript = stt_runner.transcribe(prompt_audio_path)
-    if not transcript:
-        raise HTTPException(status_code=500, detail="Speech-to-text produced an empty transcript.")
-
-    transcript_path.write_text(transcript, encoding="utf-8")
+    database.create_job(
+        job_id,
+        "avatar_voice_response",
+        model=OLLAMA_MODEL,
+        avatar_filename=avatar.filename or "avatar.png",
+        avatar_content_type=avatar.content_type or "application/octet-stream",
+        avatar_data=avatar_path.read_bytes(),
+        input_audio_filename=audio.filename or "prompt.webm",
+        input_audio_content_type=audio.content_type or "application/octet-stream",
+        input_audio_data=prompt_audio_path.read_bytes(),
+    )
 
     try:
+        transcript = stt_runner.transcribe(prompt_audio_path)
+        if not transcript:
+            raise HTTPException(status_code=500, detail="Speech-to-text produced an empty transcript.")
+
+        transcript_path.write_text(transcript, encoding="utf-8")
         reply = generate_reply(transcript)
-    except urllib.error.URLError as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to reach Ollama: {exc}") from exc
+        text_path.write_text(reply, encoding="utf-8")
+        tts_result = await tts_runner.synthesize_to_file(reply, reply_audio_path)
+        if tts_result.returncode != 0 or not reply_audio_path.exists():
+            raise HTTPException(status_code=500, detail={"message": "Speech synthesis failed.", "stdout": tts_result.stdout[-4000:], "stderr": tts_result.stderr[-4000:]})
 
-    text_path.write_text(reply, encoding="utf-8")
-    tts_result = await tts_runner.synthesize_to_file(reply, reply_audio_path)
-    if tts_result.returncode != 0 or not reply_audio_path.exists():
-        raise HTTPException(status_code=500, detail={"message": "Speech synthesis failed.", "stdout": tts_result.stdout[-4000:], "stderr": tts_result.stderr[-4000:]})
+        wav2lip_result = await runner.generate(avatar_path, reply_audio_path, video_path)
+        if wav2lip_result.returncode != 0 or not video_path.exists():
+            raise HTTPException(status_code=500, detail={"message": "Wav2Lip generation failed.", "stdout": wav2lip_result.stdout[-4000:], "stderr": wav2lip_result.stderr[-4000:]})
 
-    wav2lip_result = await runner.generate(avatar_path, reply_audio_path, video_path)
-    if wav2lip_result.returncode != 0 or not video_path.exists():
-        raise HTTPException(status_code=500, detail={"message": "Wav2Lip generation failed.", "stdout": wav2lip_result.stdout[-4000:], "stderr": wav2lip_result.stderr[-4000:]})
-
-    expression = infer_expression(reply)
-    return {
-        "transcript": transcript,
-        "reply": reply,
-        "model": OLLAMA_MODEL,
-        "job_id": job_id,
-        "expression": expression,
-        "audio_url": f"/api/jobs/{job_id}/audio",
-        "video_url": f"/api/jobs/{job_id}/video",
-    }
+        expression = infer_expression(reply)
+        database.complete_job(
+            job_id,
+            transcript=transcript,
+            reply=reply,
+            expression=expression,
+            output_audio_filename="reply.wav",
+            output_audio_content_type="audio/wav",
+            output_audio_data=reply_audio_path.read_bytes(),
+            output_video_filename="avatar-response.mp4",
+            output_video_content_type="video/mp4",
+            output_video_data=video_path.read_bytes(),
+        )
+        return {
+            "transcript": transcript,
+            "reply": reply,
+            "model": OLLAMA_MODEL,
+            "job_id": job_id,
+            "expression": expression,
+            "audio_url": f"/api/jobs/{job_id}/audio",
+            "video_url": f"/api/jobs/{job_id}/video",
+        }
+    except Exception as exc:
+        database.fail_job(job_id, job_error_message(exc))
+        raise
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
 @app.get("/api/jobs/{job_id}/audio")
 async def get_job_audio(job_id: str):
-    audio_path = jobs_dir / job_id / "outputs" / "reply.wav"
-    if not audio_path.exists():
-        raise HTTPException(status_code=404, detail="Audio not found.")
-    return FileResponse(path=audio_path, media_type="audio/wav", filename=f"{job_id}.wav")
+    return stored_media_response(job_id, "audio")
 
 
 @app.get("/api/jobs/{job_id}/video")
 async def get_job_video(job_id: str):
-    video_path = jobs_dir / job_id / "outputs" / "avatar-response.mp4"
-    if not video_path.exists():
-        raise HTTPException(status_code=404, detail="Video not found.")
-    return FileResponse(path=video_path, media_type="video/mp4", filename=f"{job_id}.mp4")
+    return stored_media_response(job_id, "video")
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    job = database.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return job
 
 
 @app.get("/api/lipsync/health")
@@ -326,12 +428,43 @@ async def generate_lipsync(avatar: UploadFile = File(...), audio: UploadFile = F
 
     save_upload(avatar, avatar_path)
     save_upload(audio, audio_path)
+    database.create_job(
+        job_id,
+        "lipsync",
+        avatar_filename=avatar.filename or "avatar.png",
+        avatar_content_type=avatar.content_type or "application/octet-stream",
+        avatar_data=avatar_path.read_bytes(),
+        input_audio_filename=audio.filename or "audio.wav",
+        input_audio_content_type=audio.content_type or "application/octet-stream",
+        input_audio_data=audio_path.read_bytes(),
+    )
 
-    result = await runner.generate(avatar_path, audio_path, output_path)
-    if result.returncode != 0 or not output_path.exists():
-        raise HTTPException(status_code=500, detail={"message": "Wav2Lip generation failed.", "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]})
+    try:
+        result = await runner.generate(avatar_path, audio_path, output_path)
+        if result.returncode != 0 or not output_path.exists():
+            raise HTTPException(status_code=500, detail={"message": "Wav2Lip generation failed.", "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]})
 
-    return FileResponse(path=output_path, media_type="video/mp4", filename=f"wav2lip-{job_id}.mp4")
+        video_data = output_path.read_bytes()
+        filename = f"wav2lip-{job_id}.mp4"
+        database.complete_job(
+            job_id,
+            output_video_filename=filename,
+            output_video_content_type="video/mp4",
+            output_video_data=video_data,
+        )
+        return Response(
+            content=video_data,
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition": f'inline; filename="{filename}"',
+                "X-Job-ID": job_id,
+            },
+        )
+    except Exception as exc:
+        database.fail_job(job_id, job_error_message(exc))
+        raise
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
 @app.get("/api/liveportrait/health")
@@ -364,22 +497,58 @@ async def generate_liveportrait(source: UploadFile = File(...), driving: UploadF
 
     save_upload(source, source_path)
     save_upload(driving, driving_path)
+    database.create_job(
+        job_id,
+        "liveportrait",
+        avatar_filename=source.filename or "source.png",
+        avatar_content_type=source.content_type or "application/octet-stream",
+        avatar_data=source_path.read_bytes(),
+        driving_filename=driving.filename or "driving.mp4",
+        driving_content_type=driving.content_type or "application/octet-stream",
+        driving_data=driving_path.read_bytes(),
+    )
 
-    result = await liveportrait_runner.generate(source_path, driving_path, output_path)
-    if result.returncode != 0 or not output_path.exists():
-        raise HTTPException(status_code=500, detail={"message": "LivePortrait generation failed.", "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]})
+    try:
+        result = await liveportrait_runner.generate(source_path, driving_path, output_path)
+        if result.returncode != 0 or not output_path.exists():
+            raise HTTPException(status_code=500, detail={"message": "LivePortrait generation failed.", "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]})
 
-    return FileResponse(path=output_path, media_type="video/mp4", filename=f"liveportrait-{job_id}.mp4")
+        video_data = output_path.read_bytes()
+        filename = f"liveportrait-{job_id}.mp4"
+        database.complete_job(
+            job_id,
+            output_video_filename=filename,
+            output_video_content_type="video/mp4",
+            output_video_data=video_data,
+        )
+        return Response(
+            content=video_data,
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition": f'inline; filename="{filename}"',
+                "X-Job-ID": job_id,
+            },
+        )
+    except Exception as exc:
+        database.fail_job(job_id, job_error_message(exc))
+        raise
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
 @app.websocket("/ws/avatar")
 async def avatar_endpoint(websocket: WebSocket):
     await manager.city_connect(websocket)
+    job_id = uuid.uuid4().hex
+    audio_data = bytearray()
+    database.create_job(job_id, "websocket_audio")
     try:
         while True:
             data = await websocket.receive_bytes()
-            await websocket.send_json({"status": "processing", "chunk_received": len(data)})
+            audio_data.extend(data)
+            await websocket.send_json({"status": "processing", "job_id": job_id, "chunk_received": len(data)})
     except WebSocketDisconnect:
+        database.complete_stream_job(job_id, bytes(audio_data))
         manager.disconnect(websocket)
         logger.info("Client disconnected")
 
